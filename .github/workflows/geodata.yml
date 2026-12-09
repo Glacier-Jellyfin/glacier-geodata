@@ -1,0 +1,183 @@
+name: Geodata
+
+# Builds the offline place-name packs of the photo viewer of Glacier
+# (Glacier-Jellyfin/glacier-androidtv) from GeoNames and publishes them as a
+# release such as geodata-2026-11. Started by hand (Actions › Geodata › Run
+# workflow) from main, then waits for approval in the environment "geodata".
+# The release never becomes "Latest". The app pins a release with its
+# scripts/geodata/pin-release.py. See README.md and SETUP.md.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag such as geodata-2026-11; empty for geodata-<current year-month UTC>
+        type: string
+        required: false
+        default: ''
+
+permissions: {}
+
+# One refresh at a time, and a started build is never cut off half way.
+concurrency:
+  group: geodata
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment: geodata
+    timeout-minutes: 120
+    permissions:
+      # Creates the tag and the release.
+      contents: write
+      # Build provenance for the packs (gh attestation verify).
+      id-token: write
+      attestations: write
+    steps:
+      # Before the download of the dump: a wrong ref or tag fails within seconds.
+      - name: Check ref and tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Run this workflow from main, not from $GITHUB_REF"
+            exit 1
+          fi
+          tag="${INPUT_TAG:-geodata-$(date -u +%Y-%m)}"
+          if [[ ! "$tag" =~ ^geodata-[0-9]{4}-(0[1-9]|1[0-2])(\.[0-9]+)?$ ]]; then
+            echo "::error::Tag '$tag' must look like geodata-2026-11 or geodata-2026-11.1"
+            exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" > /dev/null 2>&1; then
+            echo "::error::Tag $tag already exists"
+            exit 1
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::Release $tag already exists"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The script needs only the standard library, so the python3 of the runner image will do.
+      - name: Build the packs
+        run: |
+          python3 --version
+          python3 -I scripts/build-places.py --work "$RUNNER_TEMP/geonames" --out "$RUNNER_TEMP/geodata"
+          ls -l "$RUNNER_TEMP/geodata"
+          # Nothing else may reach the release, and the manifest must match the files. The set is exactly
+          # places-15000.bin.gz (all languages) and 4 levels x 7 languages: 29 packs and manifest.json.
+          python3 -I - "$RUNNER_TEMP/geodata" <<'PY'
+          import hashlib, json, os, sys
+
+          out = sys.argv[1]
+          levels = ["5000", "1000", "500", "all"]
+          langs = ["en", "de", "es", "fr", "it", "nl", "pt"]
+          packs = ["places-15000.bin.gz"] + [f"places-{lv}-{lang}.bin.gz" for lv in levels for lang in langs]
+          expected = sorted(packs + ["manifest.json"])
+          found = sorted(os.listdir(out))
+          if found != expected:
+              sys.exit(f"::error::Expected {expected} but found {found}")
+          with open(os.path.join(out, "manifest.json"), encoding="utf-8") as f:
+              manifest = json.load(f)
+          listed = {p["file"]: p for p in manifest["packs"]}
+          if manifest["formatVersion"] != 2 or len(listed) != len(manifest["packs"]) or sorted(listed) != sorted(packs):
+              sys.exit(f"::error::manifest.json lists {sorted(listed)}")
+          for name in packs:
+              with open(os.path.join(out, name), "rb") as f:
+                  data = f.read()
+              actual = hashlib.sha256(data).hexdigest()
+              if actual != listed[name]["sha256"]:
+                  sys.exit(f"::error::SHA-256 of {name} differs from manifest.json")
+              # A release asset may be up to 2 GiB.
+              if len(data) != listed[name]["gzSize"] or not 0 < len(data) < 1 << 31:
+                  sys.exit(f"::error::Size of {name} is {len(data)}, the manifest says {listed[name]['gzSize']}")
+              print(f"{name} {len(data)} {actual}")
+          # The languages of a level share one list of places, and a finer level never holds fewer places.
+          previous = listed["places-15000.bin.gz"]["entries"]
+          for lv in levels:
+              counts = {listed[f"places-{lv}-{lang}.bin.gz"]["entries"] for lang in langs}
+              if len(counts) != 1 or min(counts) < previous:
+                  sys.exit(f"::error::Level {lv} has inconsistent entry counts {sorted(counts)}")
+              previous = min(counts)
+          PY
+
+      # manifest.json is attested too: pin-release.py takes the hashes of all packs from it.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          # The glob matches exactly the 29 packs: the step above failed on any other file in the folder.
+          subject-path: |
+            ${{ runner.temp }}/geodata/places-*.bin.gz
+            ${{ runner.temp }}/geodata/manifest.json
+
+      - name: Write release notes
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          python3 -I - <<'PY'
+          import json, os
+
+          temp = os.environ["RUNNER_TEMP"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          server = os.environ["GITHUB_SERVER_URL"]
+          sha = os.environ["GITHUB_SHA"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          with open(os.path.join(temp, "geodata", "manifest.json"), encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          lines = [
+              "# Offline place names for the photo viewer of Glacier",
+              "",
+              f"GeoNames data of {manifest['dataDate']}.",
+              "",
+              f"Built by scripts/build-places.py at commit [{sha[:7]}]({server}/{repo}/commit/{sha}) "
+              f"in run [{run_id}]({server}/{repo}/actions/runs/{run_id}).",
+              "",
+              "The app downloads only the pack of its language. Level 15000 holds all languages and is built "
+              "into the app.",
+              "",
+              "| Level | Language | File | Entries | Size | SHA-256 |",
+              "| --- | --- | --- | ---: | ---: | --- |",
+          ]
+          for p in manifest["packs"]:
+              lines.append(f"| {p['level']} | {p['language'] or 'all'} | {p['file']} | {p['entries']:,} "
+                           f"| {p['gzSize']:,} bytes | `{p['sha256']}` |")
+          lines += [
+              "",
+              f"Verify: `gh attestation verify <file> --repo {repo} "
+              f"--signer-workflow {repo}/.github/workflows/geodata.yml`",
+              "",
+              "This release holds data, not an app version. "
+              "The app pins these files by checksum (core/data/.../geodata/GeoPacks.kt in "
+              "[glacier-androidtv](https://github.com/Glacier-Jellyfin/glacier-androidtv)). "
+              "The format is described in docs/FORMAT.md.",
+              "",
+              "Data: [GeoNames](https://www.geonames.org), licensed under "
+              "[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). "
+              "The packs are a subset of the GeoNames dump, converted to Glacier's binary format.",
+          ]
+          with open(os.path.join(temp, "notes.md"), "w", encoding="utf-8", newline="\n") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+
+      # Never "Latest", so releases/latest/download and the self-updater keep serving the app.
+      # Not a pre-release either: the Beta channel would look at it.
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          cd "$RUNNER_TEMP/geodata"
+          # The folder holds exactly the 29 packs and manifest.json, checked in "Build the packs".
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            places-*.bin.gz \
+            manifest.json \
+            --target "$GITHUB_SHA" \
+            --title "Place names $TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --latest=false

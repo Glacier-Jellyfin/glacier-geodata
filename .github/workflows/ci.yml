@@ -1,0 +1,46 @@
+name: CI
+
+# Checks the build script on a tiny synthetic input (scripts/test_build.py) and
+# lints the workflows. The real build is the Geodata workflow.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  script:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The scripts need only the standard library, so the python3 of the runner image will do.
+      - name: Compile the scripts
+        run: python3 -I -m py_compile scripts/build-places.py scripts/test_build.py
+
+      - name: Build a synthetic dump
+        run: python3 -I scripts/test_build.py
+
+  # Lints the workflows themselves, for example for injectable expressions and
+  # excessive permissions.
+  zizmor:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2

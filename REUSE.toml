@@ -1,0 +1,19 @@
+version = 1
+SPDX-PackageName = "Glacier geodata"
+SPDX-PackageDownloadLocation = "https://github.com/Glacier-Jellyfin/glacier-geodata"
+
+# Everything that is not listed below is Glacier's own work.
+[[annotations]]
+path = "**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Glacier contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+# The released place packs are not committed. They are a subset of the GeoNames
+# dump (https://www.geonames.org, CC BY 4.0) in Glacier's binary format. The
+# rule is here so that a pack added by mistake for a test is still attributed.
+[[annotations]]
+path = ["places-*.bin.gz", "places-*.pack", "manifest.json"]
+precedence = "override"
+SPDX-FileCopyrightText = "GeoNames (geonames.org)"
+SPDX-License-Identifier = "CC-BY-4.0"

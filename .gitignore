@@ -1,0 +1,12 @@
+# Build output and the GeoNames download cache of local runs
+build/
+.cache/
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors
+.idea/
+.vscode/
+*.iml

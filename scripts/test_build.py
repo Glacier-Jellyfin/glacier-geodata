@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Synthetic end-to-end test of build-places.py.
+
+Generates a tiny GeoNames-shaped input in a temporary folder (deterministic, nothing is
+downloaded and no GeoNames data is committed), runs the build twice and checks the output:
+the file set, the manifest, the places per level, the localized names, and that two runs
+give the same bytes.
+
+    python3 -I scripts/test_build.py
+"""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(HERE, "build-places.py")
+LEVELS = ["15000", "5000", "1000", "500", "all"]
+LANGS = ["en", "de", "es", "fr", "it", "nl", "pt"]
+EXPECTED_ENTRIES = {"15000": 3, "5000": 3, "1000": 5, "500": 6, "all": 7}
+
+
+def row(gid, name, lat, lon, fclass, fcode, cc, admin1, pop):
+    cols = [str(gid), name, name, "", lat, lon, fclass, fcode, cc, "", admin1, "", "", "", str(pop), "", "", "", "2020-01-01"]
+    return "\t".join(cols)
+
+
+def make_input(work: str) -> None:
+    rows = [
+        row(2950157, "Berlin", "52.5", "13.4", "A", "ADM1", "DE", "16", 3426354),
+        row(2951839, "Bavaria", "48.9", "11.4", "A", "ADM1", "DE", "02", 12843514),
+        row(5128638, "New York", "43.0", "-75.5", "A", "ADM1", "US", "NY", 19378102),
+        row(2950159, "Berlin", "52.52437", "13.41053", "P", "PPLC", "DE", "16", 3426354),
+        row(2867714, "Munich", "48.13743", "11.57549", "P", "PPLA", "DE", "02", 1260391),
+        row(5128581, "New York City", "40.71427", "-74.00597", "P", "PPL", "US", "NY", 8175133),
+        row(7000001, "Dorf", "48.2", "11.2", "P", "PPL", "DE", "02", 0),
+        row(7000002, "Kleinstadt", "48.3", "11.3", "P", "PPL", "DE", "02", 2000),
+        row(7000003, "Weiler", "48.4", "11.1", "P", "PPL", "DE", "02", 700),
+        row(7000004, "Amtssitz", "48.5", "11.0", "P", "PPLA3", "DE", "02", 0),
+        row(7000005, "Ortsteil", "52.6", "13.5", "P", "PPLX", "DE", "16", 0),
+        row(7000006, "Wuestung", "48.6", "11.6", "P", "PPLQ", "DE", "02", 0),
+        row(7000007, "Fluss", "48.7", "11.7", "H", "STM", "DE", "02", 0),
+    ]
+    alternates = [
+        (1, 2867714, "de", "München", 1), (2, 2867714, "es", "Múnich", 1),
+        (3, 2867714, "pt", "Munique", 1), (4, 5128581, "de", "New York City", 1),
+        (5, 5128581, "de", "New York", 1), (6, 2951839, "de", "Bayern", 1),
+        (7, 2951839, "fr", "Bavière", 1), (8, 5128638, "de", "New York", 1),
+        (9, 2867714, "fr", "Munich", 0),
+    ]
+    with zipfile.ZipFile(os.path.join(work, "allCountries.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(zipfile.ZipInfo("allCountries.txt", (2020, 1, 1, 0, 0, 0)), "\n".join(rows) + "\n")
+    with open(os.path.join(work, "admin1CodesASCII.txt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write("DE.16\tBerlin\tBerlin\t2950157\nDE.02\tBavaria\tBavaria\t2951839\nUS.NY\tNew York\tNew York\t5128638\n")
+    lines = [f"{a}\t{g}\t{lang}\t{name}\t{pref}\t\t\t\t\t" for a, g, lang, name, pref in alternates]
+    with zipfile.ZipFile(os.path.join(work, "alternateNamesV2.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(zipfile.ZipInfo("alternateNamesV2.txt", (2020, 1, 1, 0, 0, 0)), "\n".join(lines) + "\n")
+    # Without this file the script would ask geonames.org for the date of the dump.
+    with open(os.path.join(work, "allCountries.zip.lastmodified"), "w", encoding="ascii") as f:
+        f.write("Mon, 02 Nov 2026 03:04:05 GMT")
+
+
+def build(work: str, out: str) -> dict:
+    subprocess.run([sys.executable, "-I", SCRIPT, "--work", work, "--out", out], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(os.path.join(out, "manifest.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def read_pack(path: str) -> dict:
+    with gzip.open(path, "rb") as f:
+        raw = f.read()
+    h = struct.unpack_from("<4sHHIIIIIIIIIIIII", raw, 0)
+    pack = dict(zip(["magic", "version", "flags", "minPop", "date", "n", "admin1", "localized", "langs", "langOff",
+                     "cellOff", "entryOff", "adminOff", "locOff", "namesOff", "namesSize"], h))
+    assert pack["magic"] == b"GLPL" and pack["version"] == 2 and pack["flags"] == 0, pack
+    assert pack["namesOff"] + pack["namesSize"] == len(raw), "sections do not fill the file"
+    pack["raw"] = raw
+    return pack
+
+
+def blob_string(pack: dict, offset: int) -> str:
+    base = pack["namesOff"] + offset
+    (length,) = struct.unpack_from("<H", pack["raw"], base)
+    return pack["raw"][base + 2:base + 2 + length].decode("utf-8")
+
+
+def localized(pack: dict) -> list[tuple[int, int, str]]:
+    """(target, language index, name) of every localized record."""
+    result = []
+    for i in range(pack["localized"]):
+        key, off = struct.unpack_from("<II", pack["raw"], pack["locOff"] + 8 * i)
+        result.append((key >> 3, key & 7, blob_string(pack, off)))
+    return result
+
+
+def entry_names(pack: dict) -> list[str]:
+    names = []
+    for i in range(pack["n"]):
+        off = struct.unpack_from("<I", pack["raw"], pack["entryOff"] + 16 * i + 12)[0]
+        names.append(blob_string(pack, off))
+    return names
+
+
+def main() -> None:
+    with tempfile.TemporaryDirectory(prefix="glacier-geodata-test-") as tmp:
+        work = os.path.join(tmp, "work")
+        os.makedirs(work)
+        make_input(work)
+        manifest = build(work, os.path.join(tmp, "out1"))
+        again = build(work, os.path.join(tmp, "out2"))
+        assert manifest == again, "two runs differ"
+
+        out = os.path.join(tmp, "out1")
+        packs = ["places-15000.bin.gz"] + [f"places-{lv}-{lang}.bin.gz" for lv in LEVELS[1:] for lang in LANGS]
+        assert sorted(os.listdir(out)) == sorted(packs + ["manifest.json"]), sorted(os.listdir(out))
+        assert manifest["formatVersion"] == 2 and manifest["dataDate"] == "2026-11-02", manifest["dataDate"]
+        assert [p["file"] for p in manifest["packs"]] == packs
+        for p in manifest["packs"]:
+            path = os.path.join(out, p["file"])
+            with open(path, "rb") as f:
+                data = f.read()
+            assert hashlib.sha256(data).hexdigest() == p["sha256"], p["file"]
+            assert len(data) == p["gzSize"], p["file"]
+            with open(os.path.join(tmp, "out2", p["file"]), "rb") as f:
+                assert f.read() == data, f"{p['file']} differs between runs"
+            level = str(p["level"]) if p["level"] != "all" else "all"
+            assert p["entries"] == EXPECTED_ENTRIES[level], (p["file"], p["entries"])
+            assert (p["language"] is None) == (p["file"] == "places-15000.bin.gz"), p["file"]
+            pack = read_pack(path)
+            assert pack["n"] == p["entries"] and pack["langs"] == (7 if p["language"] is None else 1)
+
+        bundled = read_pack(os.path.join(out, "places-15000.bin.gz"))
+        assert sorted(entry_names(bundled)) == ["Berlin", "Munich", "New York City"], entry_names(bundled)
+        names = {(t, li): n for t, li, n in localized(bundled)}
+        munich = entry_names(bundled).index("Munich")
+        assert names[(munich, 1)] == "München" and names[(munich, 2)] == "Múnich"
+        assert names[(munich, 6)] == "Munique" and (munich, 3) not in names, "colloquial fr name must be ignored"
+        assert len(localized(bundled)) == 5, localized(bundled)  # the first preferred name of a place wins
+
+        german = read_pack(os.path.join(out, "places-5000-de.bin.gz"))
+        assert german["langs"] == 1 and sorted(n for _, _, n in localized(german)) == ["Bayern", "München"]
+    print("ok")
+
+
+if __name__ == "__main__":
+    main()
