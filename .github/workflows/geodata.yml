@@ -5,7 +5,7 @@ name: Geodata
 # release such as geodata-2026-11. Started by hand (Actions › Geodata › Run
 # workflow) from main, then waits for approval in the environment "geodata".
 # The release never becomes "Latest". The app pins a release with its
-# scripts/geodata/pin-release.py. See README.md and SETUP.md.
+# scripts/geodata/pin-release.py. See README.md.
 on:
   workflow_dispatch:
     inputs:
