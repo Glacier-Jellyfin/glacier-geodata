@@ -7,15 +7,15 @@ with its own scripts/geodata/pin-release.py. The binary format is specified in d
 
 A pack lists places of GeoNames of feature class P, with the name of the first-order
 administrative region (admin1) and the names of place and region in English, German,
-Spanish, French, Italian, Dutch and Portuguese. The app finds the nearest place of a
+Spanish, French, Italian, Dutch, Portuguese, Polish, Hungarian, Romanian and Simplified Chinese. The app finds the nearest place of a
 coordinate in it. Countries are not stored, the app localizes them through java.util.Locale.
 
 To keep downloads small, the app downloads only the pack of its UI language:
-  - level 15000 is ONE pack with all seven languages (places-15000.bin.gz). It is shipped in the
+  - level 15000 is ONE pack with all eleven languages (places-15000.bin.gz). It is shipped in the
     APK and never downloaded;
   - every other level (5000, 1000, 500, all) is written once per language, as
-    places-<level>-<language>.bin.gz (places-1000-de.bin.gz), 7 files per level. Each is a
-    normal v2 pack whose language table holds just that one language (languageCount 1,
+    places-<level>-<language>.bin.gz (places-1000-de.bin.gz), 11 files per level. Each is a
+    normal v3 pack whose language table holds just that one language (languageCount 1,
     language index 0) and whose localized records are only that language's.
 The place lists of all packs of a level are identical, only the names differ.
 
@@ -33,8 +33,9 @@ alone would drop almost every small place):
     "all" but with PPLX kept.
 
 Data: GeoNames (https://www.geonames.org, CC BY 4.0): allCountries.zip,
-admin1CodesASCII.txt and alternateNamesV2.zip, downloaded into --work if not yet there and
-streamed from the zips (nothing is extracted). Python 3 standard library only. The "all"
+admin1CodesASCII.txt and alternateNamesV2.zip, and Unihan.zip of Unicode (kSimplifiedVariant, to turn
+Traditional Chinese names into Simplified; fixed version and SHA-256 in this script), downloaded into
+--work if not yet there and streamed from the zips (nothing is extracted). Python 3 standard library only. The "all"
 level needs a few GB of memory.
 
     python3 -I scripts/build-places.py --work ~/.cache/glacier-geodata --out build/geodata
@@ -42,7 +43,7 @@ level needs a few GB of memory.
 
 --levels builds only these levels (all their files), for a test run or a refresh of one level.
 
-Writes the packs (deterministic: same input, same bytes), manifest.json (formatVersion 2, one
+Writes the packs (deterministic: same input, same bytes), manifest.json (formatVersion 3, one
 entry per file with level, language (null for the multilingual pack), file, entries, rawSize,
 gzSize, sha256) and, with --stats, stats.json, and prints the Kotlin lines for the app's table
 of pinned packs (level = 0 stands for "all"). The app's pin-release.py writes that table itself
@@ -70,10 +71,23 @@ from decimal import ROUND_HALF_UP, Decimal
 
 BASE_URL = "https://download.geonames.org/export/dump/"
 FILES = ("allCountries.zip", "admin1CodesASCII.txt", "alternateNamesV2.zip")
+# Unihan of a fixed Unicode version, checked against a constant: the Traditional to Simplified table of "zh".
+UNIHAN_FILE = "Unihan.zip"
+UNIHAN_URL = "https://www.unicode.org/Public/17.0.0/ucd/Unihan.zip"
+UNIHAN_SHA256 = "f7a48b2b545acfaa77b2d607ae28747404ce02baefee16396c5d2d7a8ef34b5e"
+# Characters with several BMP variants in Unihan that the rule of read_simplified leaves alone, set by hand.
+# 線 lists 线 and the old form 缐.
+SIMPLIFIED_OVERRIDES = {"\u7dda": "\u7ebf"}
 USER_AGENT = "glacier-geodata-build/1.0"
-LANGS = ("en", "de", "es", "fr", "it", "nl", "pt")
-LANG_BITS = 3  # language index bits of a localized key, at most 1 << LANG_BITS languages
-FORMAT_VERSION = 2
+# The order is the language index in a pack of level 15000. Only append, so that old indexes stay.
+LANGS = ("en", "de", "es", "fr", "it", "nl", "pt", "pl", "hu", "ro", "zh")
+LANG_BITS = 4  # language index bits of a localized key, at most 1 << LANG_BITS languages
+FORMAT_VERSION = 3
+# GeoNames tags of Chinese names. Plain "zh" mixes Simplified and Traditional, so a name with one of the
+# Simplified tags wins over a plain "zh" name. Traditional tags (zh-Hant, zh-TW, zh-HK, zh-MO) are never used.
+ZH_SIMPLIFIED_TAGS = ("zh-Hans", "zh-CN", "zh-SG", "zh-MY")
+# Romanian: GeoNames mostly has the cedilla letters (s, t with cedilla), the language uses comma below.
+RO_COMMA_BELOW = str.maketrans({"\u015f": "\u0219", "\u0163": "\u021b", "\u015e": "\u0218", "\u0162": "\u021a"})
 EXCLUDED_CODES = {"PPLX", "PPLH", "PPLQ", "PPLW", "PPLCH"}
 ALWAYS_EXCLUDED = {"PPLH", "PPLQ", "PPLW", "PPLCH"}
 SEAT_CODES_HIGH = {"PPLC", "PPLA", "PPLA2"}  # levels 15000 and 5000
@@ -82,7 +96,7 @@ ALL = "all"
 ALL_WITH_PLX = "all-plx"  # experimental, only measured
 BUNDLED = "15000"  # the one multilingual pack, shipped in the APK
 DEFAULT_LEVELS = "15000,5000,1000,500,all"
-MANIFEST_VERSION = 2
+MANIFEST_VERSION = 3
 NO_ADMIN1 = 0xFFFF
 CELLS = 180 * 360
 HEADER_SIZE = 64
@@ -95,6 +109,14 @@ PAIR = struct.Struct("<II")
 
 def log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
+
+
+def sha256_of(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def download(url: str, target: str) -> None:
@@ -114,15 +136,49 @@ def download(url: str, target: str) -> None:
             f.write(modified)
 
 
-def fetch_all(work: str) -> dict[str, str]:
+def fetch_all(work: str, unihan_sha256: str = UNIHAN_SHA256) -> dict[str, str]:
+    """Downloads the missing input files into work. Unihan.zip must match unihan_sha256, whether it is
+    downloaded now or was there before (a bad download is deleted)."""
     os.makedirs(work, exist_ok=True)
     paths = {}
-    for name in FILES:
+    for name in FILES + (UNIHAN_FILE,):
         path = os.path.join(work, name)
         if not os.path.exists(path):
-            download(BASE_URL + name, path)
+            download(UNIHAN_URL if name == UNIHAN_FILE else BASE_URL + name, path)
         paths[name] = path
+    actual = sha256_of(paths[UNIHAN_FILE])
+    if actual != unihan_sha256:
+        if os.path.exists(paths[UNIHAN_FILE] + ".lastmodified"):
+            os.remove(paths[UNIHAN_FILE] + ".lastmodified")
+        raise SystemExit(f"{paths[UNIHAN_FILE]} has SHA-256 {actual}, expected {unihan_sha256}. Delete it and retry.")
     return paths
+
+
+def read_simplified(path: str) -> dict[int, str]:
+    """Traditional to Simplified, one character each, from kSimplifiedVariant of Unihan_Variants.txt.
+
+    A character is mapped only if it has exactly one variant that is not itself. A character that lists
+    itself (valid in both scripts) or several variants (ambiguous) stays as it is. Variants outside the
+    BMP (rare characters of the extension planes, such as the second variant of 蘭 and 開, and the only
+    one of 瑙 that is valid as it is) are ignored first. Unihan lists the mapping one way (Traditional
+    to Simplified), so no reverse step is needed. SIMPLIFIED_OVERRIDES is applied last.
+    """
+    table: dict[int, str] = {}
+    with zipfile.ZipFile(path) as z, z.open("Unihan_Variants.txt") as raw:
+        for line in io.TextIOWrapper(raw, encoding="utf-8", newline="\n"):
+            f = line.rstrip("\n").split("\t")
+            if len(f) < 3 or f[1] != "kSimplifiedVariant" or not f[0].startswith("U+"):
+                continue
+            source = int(f[0][2:], 16)
+            targets = [int(t.split("<")[0][2:], 16) for t in f[2].split()]
+            if source > 0xFFFF:
+                continue
+            targets = [t for t in targets if t <= 0xFFFF]
+            if len(targets) == 1 and targets[0] != source:
+                table[source] = chr(targets[0])
+    for char, simple in SIMPLIFIED_OVERRIDES.items():
+        table[ord(char)] = simple
+    return table
 
 
 def data_date(path: str) -> int:
@@ -212,37 +268,61 @@ def read_admin1(path: str) -> dict[tuple[str, str], tuple[str, int]]:
     return table
 
 
-def read_alternates(path: str, wanted: set[int], preferred_only: set[int]) -> dict[int, str]:
-    """Localized name per key geonameid * 8 + language index, chosen by the rules of the pack.
+# GeoNames language tag -> (language index, specific). "specific" is True for the Simplified Chinese tags,
+# whose names win over a plain "zh" name.
+ALTERNATE_TAGS = {lang: (i, False) for i, lang in enumerate(LANGS)}
+ALTERNATE_TAGS.update({tag: (LANGS.index("zh"), True) for tag in ZH_SIMPLIFIED_TAGS})
+
+
+def read_alternates(path: str, wanted: set[int], preferred_only: set[int],
+                    simplified: dict[int, str]) -> dict[int, str]:
+    """Localized name per key geonameid * 16 + language index, chosen by the rules of the pack.
 
     Per (id, language): the first isPreferredName=1 row that is not historic or colloquial,
     else the first row that is not short, colloquial or historic. For the ids in
     preferred_only (the admin1 regions) only the first rule applies.
+
+    Chinese: the rules above run separately for the Simplified tags (ZH_SIMPLIFIED_TAGS, together as one
+    group) and for plain "zh". A name of the Simplified group wins, else the plain "zh" name is used.
+    Traditional tags are not read. The chosen plain "zh" names (and only these) are converted to Simplified
+    with the table `simplified` (read_simplified): plain "zh" mixes both scripts. Names of the Simplified
+    group are already Simplified and stay as they are.
+    Romanian: the cedilla letters are replaced by the comma-below letters.
     """
-    preferred: dict[int, str] = {}
-    fallback: dict[int, str] = {}
-    lang_index = {lang: i for i, lang in enumerate(LANGS)}
+    groups = [({}, {}), ({}, {})]  # [plain, specific] x (preferred, fallback)
+    ro = LANGS.index("ro")
     with zipfile.ZipFile(path) as z, z.open("alternateNamesV2.txt") as raw:
         for line in io.TextIOWrapper(raw, encoding="utf-8", newline="\n"):
             f = line.rstrip("\n").split("\t")
             if len(f) < 4 or not f[3]:
                 continue
-            li = lang_index.get(f[2])
-            if li is None:
+            tag = ALTERNATE_TAGS.get(f[2])
+            if tag is None:
                 continue
+            li, specific = tag
             gid = int(f[1])
             if gid not in wanted:
                 continue
             f += [""] * (8 - len(f))
             if f[6] == "1" or f[7] == "1":  # colloquial or historic
                 continue
+            name = f[3].translate(RO_COMMA_BELOW) if li == ro else f[3]
+            preferred, fallback = groups[specific]
             key = (gid << LANG_BITS) | li
             if f[4] == "1":
-                preferred.setdefault(key, f[3])
+                preferred.setdefault(key, name)
             elif f[5] != "1" and gid not in preferred_only:
-                fallback.setdefault(key, f[3])
-    fallback.update(preferred)
-    return fallback
+                fallback.setdefault(key, name)
+    chosen: dict[int, str] = {}
+    chosen.update(groups[0][1])
+    chosen.update(groups[0][0])
+    zh = LANGS.index("zh")
+    for key, name in chosen.items():
+        if key & ((1 << LANG_BITS) - 1) == zh:
+            chosen[key] = name.translate(simplified)
+    chosen.update(groups[1][1])  # the specific names override
+    chosen.update(groups[1][0])
+    return chosen
 
 
 class Blob:
@@ -289,7 +369,8 @@ def cc_bytes(cc: str) -> bytes:
 
 def ascii_fold(text: str) -> str:
     """The text without accents ("Baden-Wurttemberg" for "Baden-Württemberg"): the English names of GeoNames are
-    often just this, and a region must not lose its umlaut to it."""
+    often just this, and a region must not lose its umlaut to it. Measured at level 5000: it drops no name of pl, hu,
+    ro or zh, because those names are never the plain ASCII spelling of the English one."""
     return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
 
 
@@ -317,7 +398,7 @@ class Level:
         self.admin1_table = admin1_table
         admin1_index = {key: i for i, key in enumerate(self.used)}
         if len(self.used) >= NO_ADMIN1 or n + len(self.used) >= 1 << (32 - LANG_BITS):
-            raise SystemExit("pack too large for format v2")
+            raise SystemExit("pack too large for format v3")
 
         self.blob = Blob()
         entry_names = [self.blob.add(p[1]) for p in self.entries]
@@ -371,7 +452,7 @@ def build_pack(shared: Level, alternates, date, languages: list[str]):
     del localized
     names = blob.to_bytes()
     if len(names) >= 1 << 32:
-        raise SystemExit("name blob too large for format v2")
+        raise SystemExit("name blob too large for format v3")
 
     language_table = b"".join(lang.encode("ascii") + b"\0\0" for lang in languages)
     localized_bytes = b"".join(PAIR.pack(k, o) for k, o in localized_offsets)
@@ -456,6 +537,7 @@ def main() -> None:
     parser.add_argument("--levels", default=DEFAULT_LEVELS,
                         help="comma separated: numbers, all, and the experimental all-plx")
     parser.add_argument("--stats", action="store_true", help="also print and write stats.json")
+    parser.add_argument("--unihan-sha256", default=UNIHAN_SHA256, help=argparse.SUPPRESS)  # for the test
     parser.add_argument("--stats-file", help="with --stats: rewrite this text file after every level")
     args = parser.parse_args()
     levels: list[str] = []
@@ -470,7 +552,7 @@ def main() -> None:
     os.makedirs(out, exist_ok=True)
     started = time.time()
 
-    paths = fetch_all(work)
+    paths = fetch_all(work, args.unihan_sha256)
     date = data_date(paths["allCountries.zip"])
     log(f"data date {date}")
     log("reading allCountries")
@@ -488,7 +570,9 @@ def main() -> None:
         if has_admin1(p, admin1_table):
             wanted.add(admin1_table[(p[4], p[5])][1])
     log("reading alternate names")
-    alternates = read_alternates(paths["alternateNamesV2.zip"], wanted, admin1_ids)
+    simplified = read_simplified(paths[UNIHAN_FILE])
+    log(f"{len(simplified)} Traditional characters mapped to Simplified")
+    alternates = read_alternates(paths["alternateNamesV2.zip"], wanted, admin1_ids, simplified)
     del wanted
     log(f"{len(alternates)} localized names chosen")
 

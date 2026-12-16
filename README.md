@@ -14,10 +14,17 @@ data as releases. It does not hold the data itself. The app is in
 The data is a subset of [GeoNames](https://www.geonames.org), licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The packs hold
 populated places (feature class P) with the name of the region and the names
-of place and region in English, German, Spanish, French, Italian, Dutch and
-Portuguese. They are converted to Glacier's binary format. The released files
+of place and region in English, German, Spanish, French, Italian, Dutch,
+Portuguese, Polish, Hungarian, Romanian and Simplified Chinese. They are converted to Glacier's binary format. The released files
 are therefore also under CC BY 4.0, attributed to GeoNames. The script and the
 workflows are under GPL-3.0-or-later (see `REUSE.toml` and `LICENSES/`).
+
+## Chinese names
+
+Chinese names use the Simplified tags of GeoNames first. Plain `zh` names mix
+both scripts, so they are converted to Simplified with `kSimplifiedVariant` of
+the Unicode Unihan database. The build downloads `Unihan.zip` of a fixed Unicode
+version and checks its SHA-256. The details are in `docs/FORMAT.md`.
 
 ## Format
 
@@ -27,7 +34,7 @@ The binary format and the files of a release are specified in
 ## Releases
 
 A release is named `geodata-YYYY-MM` (or `geodata-YYYY-MM.N` for a second one
-in the same month) and holds 29 packs and `manifest.json`. It is never marked
+in the same month) and holds 45 packs and `manifest.json`. It is never marked
 as Latest and never a pre-release. It holds data, not an app version.
 
 To make one:
@@ -67,7 +74,7 @@ gh attestation verify places-15000.bin.gz \
 
 ## Local build
 
-For development only. The first run downloads about 600 MB from GeoNames into
+For development only. The first run downloads about 600 MB (GeoNames and Unicode Unihan) into
 the cache folder. The `all` level needs a few GB of memory.
 
 ```sh
@@ -90,4 +97,6 @@ code comments in English, in short sentences. Security reports: see
 
 ## Attribution
 
-Contains data of [GeoNames](https://www.geonames.org), CC BY 4.0.
+Contains data of [GeoNames](https://www.geonames.org), CC BY 4.0. Chinese names
+are converted with Unicode Unihan data, Copyright (c) Unicode, Inc., under the
+[Unicode License v3](https://www.unicode.org/license.txt).

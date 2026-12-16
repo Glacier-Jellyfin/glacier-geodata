@@ -71,13 +71,13 @@ jobs:
           python3 -I scripts/build-places.py --work "$RUNNER_TEMP/geonames" --out "$RUNNER_TEMP/geodata"
           ls -l "$RUNNER_TEMP/geodata"
           # Nothing else may reach the release, and the manifest must match the files. The set is exactly
-          # places-15000.bin.gz (all languages) and 4 levels x 7 languages: 29 packs and manifest.json.
+          # places-15000.bin.gz (all languages) and 4 levels x 11 languages: 45 packs and manifest.json.
           python3 -I - "$RUNNER_TEMP/geodata" <<'PY'
           import hashlib, json, os, sys
 
           out = sys.argv[1]
           levels = ["5000", "1000", "500", "all"]
-          langs = ["en", "de", "es", "fr", "it", "nl", "pt"]
+          langs = ["en", "de", "es", "fr", "it", "nl", "pt", "pl", "hu", "ro", "zh"]
           packs = ["places-15000.bin.gz"] + [f"places-{lv}-{lang}.bin.gz" for lv in levels for lang in langs]
           expected = sorted(packs + ["manifest.json"])
           found = sorted(os.listdir(out))
@@ -86,7 +86,7 @@ jobs:
           with open(os.path.join(out, "manifest.json"), encoding="utf-8") as f:
               manifest = json.load(f)
           listed = {p["file"]: p for p in manifest["packs"]}
-          if manifest["formatVersion"] != 2 or len(listed) != len(manifest["packs"]) or sorted(listed) != sorted(packs):
+          if manifest["formatVersion"] != 3 or len(listed) != len(manifest["packs"]) or sorted(listed) != sorted(packs):
               sys.exit(f"::error::manifest.json lists {sorted(listed)}")
           for name in packs:
               with open(os.path.join(out, name), "rb") as f:
@@ -110,7 +110,7 @@ jobs:
       # manifest.json is attested too: pin-release.py takes the hashes of all packs from it.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          # The glob matches exactly the 29 packs: the step above failed on any other file in the folder.
+          # The glob matches exactly the 45 packs: the step above failed on any other file in the folder.
           subject-path: |
             ${{ runner.temp }}/geodata/places-*.bin.gz
             ${{ runner.temp }}/geodata/manifest.json
@@ -159,7 +159,9 @@ jobs:
               "",
               "Data: [GeoNames](https://www.geonames.org), licensed under "
               "[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). "
-              "The packs are a subset of the GeoNames dump, converted to Glacier's binary format.",
+              "The packs are a subset of the GeoNames dump, converted to Glacier's binary format. "
+              "Chinese names are converted with Unicode Unihan data, Copyright (c) Unicode, Inc., "
+              "[Unicode License v3](https://www.unicode.org/license.txt).",
           ]
           with open(os.path.join(temp, "notes.md"), "w", encoding="utf-8", newline="\n") as f:
               f.write("\n".join(lines) + "\n")
@@ -173,7 +175,7 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           cd "$RUNNER_TEMP/geodata"
-          # The folder holds exactly the 29 packs and manifest.json, checked in "Build the packs".
+          # The folder holds exactly the 45 packs and manifest.json, checked in "Build the packs".
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
             places-*.bin.gz \
             manifest.json \
